@@ -89,6 +89,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     static var checkedRestart = false
     /// True while this copy is off screen with its keys and panels freed. viewWillAppear builds them again.
     var releasedViews = false
+    /// True while the app this copy types into is in the background.
+    var hostInBackground = false
     var keyPreview: KeyPreview?
     /// While searching emoji, typed letters go into this query instead of the document.
     var searchMode: SearchMode? { didSet { if searchMode != oldValue { noteShownScreen() } } }
@@ -127,7 +129,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         for name in [NSNotification.Name.NSExtensionHostWillResignActive, .NSExtensionHostDidEnterBackground] {
             center.addObserver(self, selector: #selector(hostBecameInactive), name: name, object: nil)
         }
-        center.addObserver(self, selector: #selector(hostBecameActive), name: .NSExtensionHostDidBecomeActive, object: nil)
+        center.addObserver(self, selector: #selector(hostBecameActive(_:)), name: .NSExtensionHostDidBecomeActive, object: nil)
+        center.addObserver(self, selector: #selector(hostEnteredBackground(_:)), name: .NSExtensionHostDidEnterBackground, object: nil)
+        center.addObserver(self, selector: #selector(hostWillEnterForeground(_:)), name: .NSExtensionHostWillEnterForeground, object: nil)
         hasDictationKey = false // Keep Apple's system dictation button where iOS provides one.
         view.isMultipleTouchEnabled = true // overlapping taps from fast typing
         root.axis = .vertical; root.spacing = 5
@@ -170,6 +174,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        hostInBackground = false
+        prepareToShow()
+    }
+
+    /// Builds the keys, toolbar and panels from the saved settings, as every time the keyboard shows.
+    func prepareToShow() {
         Self.onScreen = self
         noteShownScreen() // ends the time the keyboard was closed, before anything is rebuilt
         toolbarExpanded = !crashNotice
@@ -223,6 +233,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         suggestionWork?.cancel(); suggestionWork = nil; generation += 1
         onlineTask?.cancel(); if writingResult == nil { writingAction = nil }
         repeatDelete?.invalidate(); repeatDelete = nil
+        clipboardTimer?.invalidate(); clipboardTimer = nil
         autoreleasepool {
             removeAccentPopup(); keyPreview?.removeFromSuperview(); keyPreview = nil
             handwriting?.stop(); handwriting = nil
@@ -232,6 +243,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             keys = KeyAreaView(); letterButtons = []; swipeGesture = nil
             currentSuggestions = []; recentEmojiCache = nil
         }
+        lastReadSource = nil // text read for a writing tool doesn't stay in a hidden copy
         MemoryMeter.noteFreed(since: before)
     }
 
@@ -248,9 +260,44 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         store.recordMemoryPeaks(MemoryMeter.peaksByScreen)
     }
 
-    @objc func hostBecameActive() {
+    @objc func hostBecameActive(_ note: Notification) {
+        if isAboutMyHost(note) { showAgainAfterBackground() }
         guard isViewLoaded, view.window != nil else { return }
         store.sessionOpen = true; markActive(force: true)
+    }
+
+    /// iOS keeps a keyboard copy, keys and all, for every app left with the keyboard open, and tells it neither
+    /// that it was hidden nor that it shows again; 24 copies held 121 MB in a tester's report. So a copy frees
+    /// its keys and panels when its own app goes to the background, and builds them again when it returns.
+    @objc func hostEnteredBackground(_ note: Notification) {
+        guard isAboutMyHost(note) else { return }
+        hostInBackground = true
+        if Self.onScreen === self { Self.onScreen = nil }
+        // A moment later, so the app switcher's snapshot of the app still shows the keys.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, self.hostInBackground else { return }
+            self.releaseHiddenViews()
+        }
+    }
+
+    @objc func hostWillEnterForeground(_ note: Notification) {
+        guard isAboutMyHost(note) else { return }
+        showAgainAfterBackground()
+    }
+
+    /// The app this copy types into is back: rebuild what was freed before the keyboard shows.
+    func showAgainAfterBackground() {
+        hostInBackground = false
+        guard releasedViews, isViewLoaded else { return }
+        prepareToShow()
+        DispatchQueue.main.async { [weak self] in self?.startClipboardWatch() }
+    }
+
+    /// iOS sends app notifications to every keyboard copy in the process, with the extension context of the
+    /// app concerned as the object.
+    func isAboutMyHost(_ note: Notification) -> Bool {
+        guard let context = extensionContext, let object = note.object as AnyObject? else { return false }
+        return object === context
     }
 
     /// Notes that the keyboard is in use, at most once every few seconds so typing stays fast.
@@ -308,8 +355,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
-        guard !releasedViews else { return } // rebuilt with the current text when it shows again
         guard !readingText else { return } // the keyboard is moving the cursor to read the text box
+        guard !releasedViews else {
+            // Shown again without iOS saying so: build the keys now. A hidden copy waits until it shows.
+            if !hostInBackground && view.window != nil { prepareToShow() }
+            return
+        }
         if let correction, !correction.canUndo(context: before) { self.correction = nil }
         if !before.hasSuffix(glideSuffix) { glideChoices = [] }
         if preferences.theme == .auto && wantsDarkPalette != usingDarkPalette { reloadPreferences() }
@@ -388,7 +439,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         // Free everything that can be reloaded, so iOS doesn't close the keyboard.
         suggestionWork?.cancel(); keyPreview?.removeFromSuperview(); keyPreview = nil
         // iOS sends the same warning to every keyboard copy it keeps. A copy that is off screen frees its keys and panels.
-        if Self.onScreen !== self && viewIfLoaded?.window == nil { releaseHiddenViews() }
+        if Self.onScreen !== self && (viewIfLoaded?.window == nil || hostInBackground) { releaseHiddenViews() }
         // The rest is shared by all copies, so only the first copy to hear a warning records it and trims.
         let now = Date.timeIntervalSinceReferenceDate
         guard now - Self.lastMemoryWarning > 2 else { return }
