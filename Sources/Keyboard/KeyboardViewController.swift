@@ -181,6 +181,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     /// Builds the keys, toolbar and panels from the saved settings, as every time the keyboard shows.
     func prepareToShow() {
         Self.onScreen = self
+        // Copies out of every window, or whose app is in the background, aren't shown: free their keys now
+        // rather than waiting for a memory warning.
+        for other in Self.liveCopies.allObjects where other !== self && !other.releasedViews
+            && (other.viewIfLoaded?.window == nil || other.hostInBackground) {
+            other.releaseHiddenViews()
+        }
         noteShownScreen() // ends the time the keyboard was closed, before anything is rebuilt
         toolbarExpanded = !crashNotice
         reloadPreferences()
