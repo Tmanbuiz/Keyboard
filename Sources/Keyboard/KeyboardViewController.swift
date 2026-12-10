@@ -250,13 +250,20 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             currentSuggestions = []; recentEmojiCache = nil
         }
         lastReadSource = nil // text read for a writing tool doesn't stay in a hidden copy
+        // Dictionaries too: the shared cache keeps only a few and lets the rest go after a language change or a
+        // memory warning, but a hidden copy holding its own would keep them, about 2 MB a language. In build 38,
+        // 32 copies without keys still held 134 MB. They load again from the cache when the copy shows.
+        engine = SuggestionEngine(language: pack, lexicons: []); engineKey = ""
+        supplemental = []; protectedWords = []; shortcuts = [:]; requestedSupplementaryLexicon = false
         MemoryMeter.noteFreed(since: before)
     }
 
     /// The "Memory now" figures: memory used, keyboard copies alive and how many still hold their keys.
     static func memoryReport() -> String {
-        let withKeys = liveCopies.allObjects.filter { $0.isViewLoaded && !$0.releasedViews }.count
-        return MemoryMeter.report(copies: KeyboardInstanceCounter.count, withKeys: withKeys)
+        let copies = liveCopies.allObjects
+        let withKeys = copies.filter { $0.isViewLoaded && !$0.releasedViews }.count
+        let withDictionaries = copies.filter { !$0.engine.lexicons.isEmpty }.count
+        return MemoryMeter.report(copies: KeyboardInstanceCounter.count, withKeys: withKeys, withDictionaries: withDictionaries)
     }
 
     /// The app using the keyboard left the screen. iOS may now remove the keyboard without telling it.
@@ -296,7 +303,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         hostInBackground = false
         guard releasedViews, isViewLoaded else { return }
         prepareToShow()
-        DispatchQueue.main.async { [weak self] in self?.startClipboardWatch() }
+        DispatchQueue.main.async { [weak self] in self?.startClipboardWatch(); self?.loadSupplementaryLexiconIfNeeded() }
     }
 
     /// iOS sends app notifications to every keyboard copy in the process, with the extension context of the

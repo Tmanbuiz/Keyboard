@@ -147,16 +147,16 @@ enum MemoryMeter {
     }
 
     /// For example "used 182 MB (31 MB at start, highest 190 MB) · heap 60 MB · graphics 90 MB · other 32 MB ·
-    /// keyboard copies 3 (1 with keys) · hidden copies freed 20 MB · dictionaries 4 MB · emoji 9 MB ·
-    /// spell checker 41 MB · handwriting 0 MB".
-    static func report(copies: Int, withKeys: Int) -> String {
+    /// keyboard copies 3 (1 with keys, 1 with dictionaries) · hidden copies freed 20 MB · dictionaries 4 MB ·
+    /// emoji 9 MB · spell checker 41 MB · handwriting 0 MB".
+    static func report(copies: Int, withKeys: Int, withDictionaries: Int) -> String {
         lock.lock(); let parts = growth, start = startBytes, freed = freedByHiding; lock.unlock()
         let split = kinds()
         var text = "used \(megabytes(Int64(footprint))) MB ("
         if let start { text += "\(megabytes(Int64(start))) MB at start, " }
         text += "highest \(megabytes(Int64(peakFootprint))) MB)"
         text += " · heap \(megabytes(Int64(split.heap))) MB · graphics \(megabytes(Int64(split.graphics))) MB · other \(megabytes(Int64(split.other))) MB"
-        text += " · keyboard copies \(copies) (\(withKeys) with keys)"
+        text += " · keyboard copies \(copies) (\(withKeys) with keys, \(withDictionaries) with dictionaries)"
         text += " · hidden copies freed \(megabytes(freed)) MB"
         text += " · dictionaries \(megabytes(parts[.dictionaries] ?? 0)) MB"
         text += " · emoji \(megabytes(parts[.emoji] ?? 0)) MB"
