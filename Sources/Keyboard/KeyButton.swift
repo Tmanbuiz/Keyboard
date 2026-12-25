@@ -52,9 +52,59 @@ extension UIColor {
 /// standard key click, which follows the person's Keyboard Clicks setting and needs no Full Access.
 final class KeyboardInputView: UIInputView, UIInputViewAudioFeedback {
     var enableInputClicksWhenVisible: Bool { true }
+    /// Root views made and freed in this process, for the memory report.
+    nonisolated static let life = LifeCounter()
+    /// How many root views were decoded rather than made in code.
+    nonisolated static let decoded = LifeCounter()
+
+    override init(frame: CGRect, inputViewStyle: UIInputView.Style) {
+        super.init(frame: frame, inputViewStyle: inputViewStyle)
+        Self.life.noteMade()
+    }
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        Self.life.noteMade(); Self.decoded.noteMade()
+    }
+    deinit { Self.life.noteFreed() }
+
+    private static let attemptKey = "inputView.decodeAttempt", failedKey = "inputView.decodeFailed"
+
+    /// iOS doesn't free a UIInputView made in code: it and an internal content view hold each other, so it stays
+    /// in memory after iOS lets its keyboard copy go (Apple developer forums, thread 807619). A UIInputView decoded
+    /// the way a storyboard is loaded is freed normally. This decodes a plain empty view as the keyboard's root view.
+    /// The keyboard paints its own opaque background, so it looks the same. If decoding ever stopped the keyboard,
+    /// later copies go back to making the view in code.
+    static func make() -> KeyboardInputView {
+        let defaults = UserDefaults.standard
+        if !defaults.bool(forKey: failedKey) {
+            if defaults.bool(forKey: attemptKey) {
+                defaults.set(true, forKey: failedKey) // the last attempt never finished
+            } else {
+                defaults.set(true, forKey: attemptKey)
+                let view = decodedView()
+                defaults.set(false, forKey: attemptKey)
+                if let view { return view }
+            }
+        }
+        return KeyboardInputView(frame: .zero, inputViewStyle: .keyboard)
+    }
+
+    private static func decodedView() -> KeyboardInputView? {
+        let archiver = NSKeyedArchiver(requiringSecureCoding: false)
+        archiver.encode(UIView(frame: .zero), forKey: NSKeyedArchiveRootObjectKey)
+        archiver.finishEncoding()
+        guard let unarchiver = try? NSKeyedUnarchiver(forReadingFrom: archiver.encodedData) else { return nil }
+        unarchiver.requiresSecureCoding = false
+        unarchiver.setClass(KeyboardInputView.self, forClassName: "UIView")
+        defer { unarchiver.finishDecoding() }
+        return unarchiver.decodeObject(forKey: NSKeyedArchiveRootObjectKey) as? KeyboardInputView
+    }
 }
 
 final class KeyButton: UIButton {
+    /// Keys made and freed in this process. Many more alive than one keyboard shows would mean old keys never freed.
+    nonisolated static let life = LifeCounter()
+    deinit { Self.life.noteFreed() }
     var onTap: (() -> Void)?
     var letter: Character?
     /// Characters offered when this key is held (accents, punctuation).
@@ -71,6 +121,7 @@ final class KeyButton: UIButton {
 
     init(title: String, hint: String? = nil, palette: KeyboardPalette, function: Bool = false) {
         super.init(frame: .zero)
+        Self.life.noteMade()
         normalColor = function ? palette.function : palette.key
         backgroundColor = normalColor
         layer.cornerRadius = 7

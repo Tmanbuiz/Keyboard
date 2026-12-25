@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Measures where the keyboard's memory goes, for the diagnostic report in ⚙︎. It records megabytes and
 /// screen names only, never anything typed. Each part is measured as the change in memory while that part
@@ -8,7 +9,7 @@ enum MemoryMeter {
 
     private static let lock = NSLock()
     private static var growth: [Part: Int64] = [:]
-    /// Memory given back by keyboard copies that went off screen and freed their keys and panels.
+    /// Live heap given back by keyboard copies that went off screen and freed their keys and panels.
     private static var freedByHiding: Int64 = 0
     /// Memory in use when the first keyboard screen loaded in this process.
     private static var startBytes: UInt64?
@@ -115,12 +116,6 @@ enum MemoryMeter {
 
     private static func megabytes(_ bytes: Int64) -> Int { Int(max(bytes, 0) / 1_048_576) }
 
-    /// Adds the memory a hidden keyboard copy gave back since `before`.
-    static func noteFreed(since before: UInt64) {
-        let freed = Int64(before) - Int64(footprint)
-        lock.lock(); freedByHiding += max(freed, 0); lock.unlock()
-    }
-
     /// Credits the screen shown since the last call with the memory it reached, then follows `screen`.
     /// Called the moment the screen changes, when the keyboard closes or the app leaves, and at a memory warning.
     static func noteScreen(_ screen: String) {
@@ -148,30 +143,121 @@ enum MemoryMeter {
 
     /// For example "used 182 MB (31 MB at start, highest 190 MB) · heap 60 MB · graphics 90 MB · other 32 MB ·
     /// keyboard copies 3 (1 with keys, 1 with dictionaries) · hidden copies freed 20 MB · dictionaries 4 MB ·
-    /// emoji 9 MB · spell checker 41 MB · handwriting 0 MB".
-    static func report(copies: Int, withKeys: Int, withDictionaries: Int) -> String {
-        lock.lock(); let parts = growth, start = startBytes, freed = freedByHiding; lock.unlock()
+    /// emoji 9 MB · spell checker 41 MB · handwriting 0 MB", then the counts that tell where the rest went.
+    static func report(_ copies: CopyCensus) -> String {
+        lock.lock()
+        let parts = growth, start = startBytes, freed = freedByHiding
+        let newCopy = newCopies, keys = keyBuilds, hidden = hides, returned = givenBack
+        lock.unlock()
         let split = kinds()
+        let heap = heapStatistics()
         var text = "used \(megabytes(Int64(footprint))) MB ("
         if let start { text += "\(megabytes(Int64(start))) MB at start, " }
         text += "highest \(megabytes(Int64(peakFootprint))) MB)"
         text += " · heap \(megabytes(Int64(split.heap))) MB · graphics \(megabytes(Int64(split.graphics))) MB · other \(megabytes(Int64(split.other))) MB"
-        text += " · keyboard copies \(copies) (\(withKeys) with keys, \(withDictionaries) with dictionaries)"
+        text += " · keyboard copies \(copies.alive) (\(copies.withKeys) with keys, \(copies.withDictionaries) with dictionaries)"
         text += " · hidden copies freed \(megabytes(freed)) MB"
         text += " · dictionaries \(megabytes(parts[.dictionaries] ?? 0)) MB"
         text += " · emoji \(megabytes(parts[.emoji] ?? 0)) MB"
         text += " · spell checker \(megabytes(parts[.spellChecker] ?? 0)) MB"
         text += " · handwriting \(megabytes(parts[.handwriting] ?? 0)) MB"
+        // Whether iOS ever lets old copies go, and what state the ones it keeps are in.
+        text += " · copies made \(copies.made), freed \(copies.freed)"
+        text += " · in a window \(copies.inWindow), app in background \(copies.appAway), unlinked \(copies.unlinked), oldest \(age(minutes: copies.oldestMinutes))"
+        let roots = KeyboardInputView.life.counts
+        text += " · root views made \(roots.made) (\(KeyboardInputView.decoded.counts.made) decoded), freed \(roots.freed)"
+        text += " · keys alive \(KeyButton.life.alive)"
+        // Live heap is what objects use now; the heap figure above also counts freed pieces iOS hasn't taken back.
+        text += " · live heap \(megabytes(Int64(heap.inUse))) MB (peak \(megabytes(Int64(heap.peak))) MB)"
+        text += " · new copy adds \(tenths(newCopy.average)) MB (\(newCopy.count) measured), its keys \(tenths(keys.average)) MB, hiding frees \(tenths(hidden.average)) MB"
+        text += " · given back to iOS \(megabytes(returned)) MB"
         return text
     }
+
+    private static func tenths(_ bytes: Int64) -> String { String(format: "%.1f", Double(bytes) / 1_048_576) }
+    private static func age(minutes: Int) -> String { minutes < 120 ? "\(minutes) min" : "\(minutes / 60) h" }
+
+    // MARK: Heap accounting
+
+    /// A running total of one kind of measurement, to report its average.
+    struct Running {
+        var total: Int64 = 0
+        var count = 0
+        var average: Int64 { count > 0 ? total / Int64(count) : 0 }
+        mutating func add(_ bytes: Int64) { total += bytes; count += 1 }
+    }
+    private static var newCopies = Running()
+    private static var keyBuilds = Running()
+    private static var hides = Running()
+    /// Free heap pages handed back to iOS, in bytes.
+    private static var givenBack: Int64 = 0
+    private static var givingBack = false
+    private static let reliefQueue = DispatchQueue(label: "com.wiantribe.keyboard.memory", qos: .utility)
+
+    /// Heap in use by live objects, heap taken from iOS (in use plus free pieces), and the most ever in use.
+    static func heapStatistics() -> (inUse: UInt64, held: UInt64, peak: UInt64) {
+        var stats = malloc_statistics_t()
+        malloc_zone_statistics(nil, &stats) // nil sums every heap zone
+        return (UInt64(stats.size_in_use), UInt64(stats.size_allocated), UInt64(max(stats.max_size_in_use, stats.size_in_use)))
+    }
+
+    /// Heap in use by live objects now, in bytes. About a millisecond; called when a copy is made, shown or hidden.
+    static var liveHeap: UInt64 { heapStatistics().inUse }
+
+    /// Heap given back by hidden copies so far. A new copy's own cost adds this back, so other copies freeing
+    /// their keys meanwhile doesn't make it look smaller.
+    static var hiddenFreedTotal: Int64 { lock.lock(); defer { lock.unlock() }; return freedByHiding }
+
+    static func noteNewCopy(_ bytes: Int64) { lock.lock(); newCopies.add(bytes); lock.unlock() }
+    static func noteKeysBuilt(_ bytes: Int64) { lock.lock(); keyBuilds.add(bytes); lock.unlock() }
+
+    /// Records what a copy going off screen freed since `liveBefore`, then hands the free pages back to iOS.
+    static func noteHidden(liveBefore: UInt64) {
+        let freed = Int64(liveBefore) - Int64(liveHeap)
+        lock.lock(); hides.add(freed); freedByHiding += max(freed, 0); lock.unlock()
+        giveBackFreeMemory()
+    }
+
+    /// Freed heap stays counted against the keyboard's limit until it is handed back, and iOS ends the keyboard
+    /// by that count. This hands back whole free pages (a public malloc call), at most every few seconds unless
+    /// `now`, off the main thread so typing never waits for it.
+    static func giveBackFreeMemory(now: Bool = false) {
+        lock.lock()
+        if givingBack && !now { lock.unlock(); return }
+        givingBack = true
+        lock.unlock()
+        reliefQueue.asyncAfter(deadline: .now() + (now ? 0 : 2)) {
+            let returned = malloc_zone_pressure_relief(nil, 0)
+            MemoryMeter.lock.lock()
+            MemoryMeter.givenBack += Int64(returned); MemoryMeter.givingBack = false
+            MemoryMeter.lock.unlock()
+        }
+    }
+}
+
+/// Counts objects of one kind made and freed in this process, for the memory report.
+final class LifeCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var made = 0, freed = 0
+    func noteMade() { lock.lock(); made += 1; lock.unlock() }
+    func noteFreed() { lock.lock(); freed += 1; lock.unlock() }
+    var counts: (made: Int, freed: Int) { lock.lock(); defer { lock.unlock() }; return (made, freed) }
+    var alive: Int { let counts = self.counts; return counts.made - counts.freed }
+}
+
+/// What the memory report says about the keyboard copies alive in this process.
+struct CopyCensus {
+    var alive = 0, made = 0, freed = 0, withKeys = 0, withDictionaries = 0
+    /// Copies whose view is in a window; copies whose app is in the background; copies iOS no longer links to an app.
+    var inWindow = 0, appAway = 0, unlinked = 0
+    var oldestMinutes = 0
 }
 
 /// Counts keyboard screens alive in memory. iOS normally keeps one; a higher number means old
 /// keyboards were never freed, and each one holds its own keys and suggestions.
 final class KeyboardInstanceCounter {
-    private static let lock = NSLock()
-    private static var live = 0
-    static var count: Int { lock.lock(); defer { lock.unlock() }; return live }
-    init() { Self.lock.lock(); Self.live += 1; Self.lock.unlock() }
-    deinit { Self.lock.lock(); Self.live -= 1; Self.lock.unlock() }
+    static let life = LifeCounter()
+    static var count: Int { life.alive }
+    init() { Self.life.noteMade() }
+    deinit { Self.life.noteFreed() }
 }

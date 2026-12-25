@@ -9,7 +9,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     var engine = SuggestionEngine(language: KeyboardLanguage.english.pack, lexicons: [])
     var engineKey = ""
     var pack: LanguagePack { preferences.language.pack }
-    let checker = UITextChecker()
+    /// Apple's spell checker, one for the whole keyboard rather than one per copy. Suggestions use it on their own
+    /// queue, one copy at a time, so the lock never makes typing wait.
+    nonisolated(unsafe) static let checker = UITextChecker()
+    nonisolated(unsafe) static let checkerLock = NSLock()
     var requestedSupplementaryLexicon = false
     let decoder = GlideDecoder()
     let root = UIStackView()
@@ -34,7 +37,13 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     var currentSuggestions: [WordSuggestion] = []
     var letterButtons: [KeyButton] = []
     weak var shiftKey: KeyButton?
-    lazy var haptic = UISelectionFeedbackGenerator()
+    /// Made on the first key press that wants a tap feel, and let go when the copy goes off screen.
+    var hapticGenerator: UISelectionFeedbackGenerator?
+    var haptic: UISelectionFeedbackGenerator {
+        if let generator = hapticGenerator { return generator }
+        let generator = UISelectionFeedbackGenerator(); hapticGenerator = generator
+        return generator
+    }
     var swipeGesture: UIPanGestureRecognizer?
     var glidePath: [GlidePoint] = []
     var glideLayer = CAShapeLayer()
@@ -79,6 +88,13 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     var recentEmojiCache: [String]?
     /// Counts this keyboard in the memory report, to spot old keyboards that were never freed.
     let instanceCounter = KeyboardInstanceCounter()
+    /// When iOS made this copy, so the report can say how long it keeps old ones.
+    let createdAt = Date()
+    /// Live heap when this copy's view began loading, and what hidden copies had freed by then. A moment after the
+    /// copy first shows, the difference is what one new copy costs.
+    var heapAtLoad: UInt64 = 0
+    var hiddenFreedAtLoad: Int64 = 0
+    var measuredNewCopy = false
     /// Every keyboard copy alive in this process, to count in the report how many still hold their keys.
     static let liveCopies = NSHashTable<KeyboardViewController>.weakObjects()
     /// The copy most recently shown. Only one keyboard is on screen at a time.
@@ -103,10 +119,23 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     var usingDarkPalette = true
 
     override func loadView() {
-        // A custom input view lets the keyboard play the system key click.
-        let input = KeyboardInputView(frame: .zero, inputViewStyle: .keyboard)
+        heapAtLoad = MemoryMeter.liveHeap; hiddenFreedAtLoad = MemoryMeter.hiddenFreedTotal
+        // A custom input view lets the keyboard play the system key click. It is decoded rather than made in code,
+        // so iOS can free it with the copy; see KeyboardInputView.make().
+        let input = KeyboardInputView.make()
         inputView = input
         view = input
+    }
+
+    deinit {
+        // If iOS keeps this copy's root view after letting the copy go, the keyboard's own views must not stay
+        // with it. Removing them from the root view lets them go with the copy.
+        let ours: [UIView] = [root, keyPreview, accentPopup].compactMap { $0 }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { ours.forEach { $0.removeFromSuperview() } }
+        } else {
+            DispatchQueue.main.async { ours.forEach { $0.removeFromSuperview() } }
+        }
     }
 
     override func viewDidLoad() {
@@ -123,6 +152,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
                 store.unexpectedCloses += 1
                 store.lastRestartNote = store.sessionMemoryNote
             }
+            // A new build starts its health counts from zero, so a report describes only the build installed.
+            let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+            if store.healthBuild != build {
+                store.resetHealthCounters(); MemoryMeter.resetScreenPeaks(); store.healthBuild = build
+            }
+            _ = Self.checker // made here, on the main thread, before suggestions use it on their queue
         }
         store.sessionOpen = false
         let center = NotificationCenter.default
@@ -189,7 +224,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         }
         noteShownScreen() // ends the time the keyboard was closed, before anything is rebuilt
         toolbarExpanded = !crashNotice
+        // Keys built from nothing (a new copy, or one that freed them) are measured for the memory report.
+        let fresh = releasedViews || letterButtons.isEmpty, before = fresh ? MemoryMeter.liveHeap : 0
         reloadPreferences()
+        if fresh { MemoryMeter.noteKeysBuilt(Int64(MemoryMeter.liveHeap) - Int64(before)) }
         store.sessionOpen = true; markActive(force: true)
     }
 
@@ -200,6 +238,18 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             guard let self, self.view.window != nil else { return }
             self.startClipboardWatch()
             self.loadSupplementaryLexiconIfNeeded()
+        }
+        // What a new copy costs, measured once it has been on screen for a moment. The first copy in a process also
+        // loads what all copies share (dictionaries, emoji), so only later copies are counted.
+        if !measuredNewCopy {
+            measuredNewCopy = true
+            if KeyboardInstanceCounter.life.counts.made > 1 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                    guard let self else { return }
+                    let grew = Int64(MemoryMeter.liveHeap) - Int64(self.heapAtLoad)
+                    MemoryMeter.noteNewCopy(grew + MemoryMeter.hiddenFreedTotal - self.hiddenFreedAtLoad)
+                }
+            }
         }
         // Build the emoji tables just after the keyboard appears, off the first-frame path.
         if preferences.emojiPredictions && !safeMode && !EmojiCatalog.shared.isWarm {
@@ -235,7 +285,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     func releaseHiddenViews() {
         guard isViewLoaded, !releasedViews else { return }
         releasedViews = true
-        let before = MemoryMeter.footprint
+        let before = MemoryMeter.liveHeap
         suggestionWork?.cancel(); suggestionWork = nil; generation += 1
         onlineTask?.cancel(); if writingResult == nil { writingAction = nil }
         repeatDelete?.invalidate(); repeatDelete = nil
@@ -248,6 +298,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             glideLayer.removeFromSuperlayer(); glidePath = []
             keys = KeyAreaView(); letterButtons = []; swipeGesture = nil
             currentSuggestions = []; recentEmojiCache = nil
+            hapticGenerator = nil
         }
         lastReadSource = nil // text read for a writing tool doesn't stay in a hidden copy
         // Dictionaries too: the shared cache keeps only a few and lets the rest go after a language change or a
@@ -255,15 +306,22 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         // 32 copies without keys still held 134 MB. They load again from the cache when the copy shows.
         engine = SuggestionEngine(language: pack, lexicons: []); engineKey = ""
         supplemental = []; protectedWords = []; shortcuts = [:]; requestedSupplementaryLexicon = false
-        MemoryMeter.noteFreed(since: before)
+        MemoryMeter.noteHidden(liveBefore: before)
     }
 
     /// The "Memory now" figures: memory used, keyboard copies alive and how many still hold their keys.
     static func memoryReport() -> String {
         let copies = liveCopies.allObjects
-        let withKeys = copies.filter { $0.isViewLoaded && !$0.releasedViews }.count
-        let withDictionaries = copies.filter { !$0.engine.lexicons.isEmpty }.count
-        return MemoryMeter.report(copies: KeyboardInstanceCounter.count, withKeys: withKeys, withDictionaries: withDictionaries)
+        var census = CopyCensus()
+        let life = KeyboardInstanceCounter.life.counts
+        census.alive = life.made - life.freed; census.made = life.made; census.freed = life.freed
+        census.withKeys = copies.filter { $0.isViewLoaded && !$0.releasedViews }.count
+        census.withDictionaries = copies.filter { !$0.engine.lexicons.isEmpty }.count
+        census.inWindow = copies.filter { $0.viewIfLoaded?.window != nil }.count
+        census.appAway = copies.filter(\.hostInBackground).count
+        census.unlinked = copies.filter { $0.extensionContext == nil }.count
+        census.oldestMinutes = Int((copies.map { -$0.createdAt.timeIntervalSinceNow }.max() ?? 0) / 60)
+        return MemoryMeter.report(census)
     }
 
     /// The app using the keyboard left the screen. iOS may now remove the keyboard without telling it.
@@ -320,7 +378,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         lastActiveMark = now
         store.sessionActiveAt = Date()
         // Screen name and megabytes only, so the report can say what came before an unexpected restart.
-        store.sessionMemoryNote = "\(diagnosticScreen) screen, \(MemoryMeter.footprint / 1_048_576) MB used, \(Self.memoryHeadroomMB) MB left"
+        store.sessionMemoryNote = "\(diagnosticScreen) screen, \(MemoryMeter.footprint / 1_048_576) MB used, \(Self.memoryHeadroomMB) MB left, \(KeyboardInstanceCounter.count) keyboard copies"
     }
 
     /// Learned words are written once typing pauses for two seconds, and at the latest every
@@ -461,6 +519,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         MemoryMeter.noteScreen(screen)
         store.memoryWarnings += 1
         store.recordMemoryWarning(screen: screen, headroomMB: Self.memoryHeadroomMB, detail: Self.memoryReport())
+        MemoryMeter.giveBackFreeMemory(now: true)
         store.recordMemoryPeaks(MemoryMeter.peaksByScreen)
         // Preserve active dictionaries and language features; trim only inactive cache entries.
         let active = Set((Self.onScreen ?? self).engine.lexicons.map(\.code))
@@ -936,9 +995,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             if let checkerLanguage, word.count > 1 && word.count < 32 {
                 let range = NSRange(location: 0, length: (word as NSString).length)
                 native = MemoryMeter.measure(.spellChecker) { () -> [String] in
-                    let completions = self.checker.completions(forPartialWordRange: range, in: word, language: checkerLanguage) ?? []
+                    Self.checkerLock.lock(); defer { Self.checkerLock.unlock() }
+                    let completions = Self.checker.completions(forPartialWordRange: range, in: word, language: checkerLanguage) ?? []
                     if !completions.isEmpty { return completions }
-                    return self.checker.guesses(forWordRange: range, in: word, language: checkerLanguage) ?? []
+                    return Self.checker.guesses(forWordRange: range, in: word, language: checkerLanguage) ?? []
                 }
             }
             var results = engine.suggestions(for: word, previous: pattern.previous, before: pattern.before, learned: learned, learnedPairs: pairs, supplemental: supplemental + Array(native.prefix(12)))
@@ -1203,7 +1263,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         let summary = "WianTribe \(version) (build \(build)) · iOS \(UIDevice.current.systemVersion)\nMemory warnings reported by iOS: \(store.memoryWarnings)\nUnconfirmed session restarts: \(closes) (not a verified crash count)\(restartNote)\nLanguages: \(preferences.activeLanguages.map(\.code).joined(separator: ", "))\nActive dictionaries: \(engine.lexicons.count)"
         let nowLine = "\nMemory now: " + Self.memoryReport()
         let lowestLine = store.lowestMemoryDetail.map { $0.isEmpty ? "" : "\nAt the lowest warning: " + $0 } ?? ""
-        let diagnostic = summary + memoryLine + screenLine + peakLine + nowLine + lowestLine
+        let lastLine = store.lastMemoryDetail.map { $0.isEmpty ? "" : "\nAt the last warning: " + $0 } ?? ""
+        let diagnostic = summary + memoryLine + screenLine + peakLine + nowLine + lowestLine + lastLine
         note(diagnostic, in: stack)
         panelButton("Copy diagnostic details", in: stack) { [weak self] in self?.copyToClipboard(diagnostic) }
         if closes > 0 || store.memoryWarnings > 0 || !store.memoryPeakScreens.isEmpty {

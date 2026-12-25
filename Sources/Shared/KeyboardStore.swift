@@ -185,11 +185,23 @@ final class KeyboardStore {
         get { local.string(forKey: "session.lowestDetail") }
         set { local.set(newValue, forKey: "session.lowestDetail") }
     }
+    /// The same figures at the most recent warning, the nearest thing to what memory looked like before iOS
+    /// ended the keyboard.
+    var lastMemoryDetail: String? {
+        get { local.string(forKey: "session.lastDetail") }
+        set { local.set(newValue, forKey: "session.lastDetail") }
+    }
+    /// The build whose health counts are kept; a new build starts them from zero.
+    var healthBuild: String? {
+        get { local.string(forKey: "session.healthBuild") }
+        set { local.set(newValue, forKey: "session.healthBuild") }
+    }
     func recordMemoryWarning(screen: String, headroomMB: Int, detail: String = "") {
         var screens = memoryWarningScreens
         screens[screen, default: 0] += 1
         memoryWarningScreens = screens
         if headroomMB < (lowestMemoryHeadroomMB ?? Int.max) { lowestMemoryHeadroomMB = headroomMB; lowestMemoryDetail = detail }
+        lastMemoryDetail = detail
     }
     /// For each keyboard screen, the most memory the keyboard reached while it was shown, in megabytes.
     var memoryPeakScreens: [String: Int] {
@@ -214,7 +226,7 @@ final class KeyboardStore {
     }
     func resetHealthCounters() {
         unexpectedCloses = 0; memoryWarnings = 0
-        memoryWarningScreens = [:]; lowestMemoryHeadroomMB = nil; lowestMemoryDetail = nil
+        memoryWarningScreens = [:]; lowestMemoryHeadroomMB = nil; lowestMemoryDetail = nil; lastMemoryDetail = nil
         memoryPeakScreens = [:]; lastRestartNote = nil
     }
     /// When the keyboard was last seen in use. Tells a restart while typing apart from iOS's routine
