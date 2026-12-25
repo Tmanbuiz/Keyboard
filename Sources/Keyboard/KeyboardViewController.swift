@@ -11,8 +11,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     var pack: LanguagePack { preferences.language.pack }
     /// Apple's spell checker, one for the whole keyboard rather than one per copy. Suggestions use it on their own
     /// queue, one copy at a time, so the lock never makes typing wait.
-    nonisolated(unsafe) static let checker = UITextChecker()
-    nonisolated(unsafe) static let checkerLock = NSLock()
+    nonisolated static let checker = UITextChecker()
+    nonisolated static let checkerLock = NSLock()
     var requestedSupplementaryLexicon = false
     let decoder = GlideDecoder()
     let root = UIStackView()
